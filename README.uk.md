@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://github.com/HuhDept/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/HuhDept/WinRust?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
   <a href="https://github.com/HuhDept/WinRust/releases"><img src="https://img.shields.io/github/downloads/HuhDept/WinRust/total?style=for-the-badge&label=downloads&color=0078D4" alt="Downloads"></a>
+  <a href="https://trendshift.io/repositories/364300?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-364300"><picture><source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/trendshift/repositories/364300/daily?language=Rust&amp;theme=dark"><img src="https://trendshift.io/api/badge/trendshift/repositories/364300/daily?language=Rust" alt="WinRust | Trendshift" width="127" height="28"></picture></a>
   <a href="https://github.com/HuhDept/WinRust/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/HuhDept/WinRust/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build" alt="Build"></a>
   <a href="https://discord.gg/5H4r7kBsxP"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
@@ -93,9 +94,9 @@
 
 1. Завантажте `WinRust.exe` з [останнього релізу](https://github.com/HuhDept/WinRust/releases/latest) (Windows 10/11, x64).
 2. Запустіть від імені адміністратора.
-3. Оберіть **Рекомендоване** і натисніть **Установити**: аналіз диска, переглядач фото та Параметри; нічого у Windows не замінюється і не видаляється. Або оберіть **Обрати самостійно** для решти. Список має чотири розділи: **Оболонка** (панель завдань і заміна Провідника), **Заміна програм Windows** (пошук, Диспетчер завдань, Блокнот, Калькулятор тощо), **Програми, які нічого не змінюють у Windows** та **Очищення Windows**. Початково позначено те, що вже є у системі: відмітьте потрібне, зніміть позначку зі встановленого компонента, щоб видалити його. Компоненти встановлюються у правильному порядку; помилка або пропуск одного не зупиняє інші, а остання сторінка показує результат для кожного компонента.
+3. Вікно встановлювача це маленький робочий стіл: кожне вікно на ньому і панель завдань це компонент. Клацніть потрібні й натисніть **Установити**. На системі без WinRust уже вибрано аналіз диска, перегляд фото та Параметри: вони нічого у Windows не замінюють і не видаляють. Клацніть встановлений компонент, щоб видалити його. Перш ніж щось у Windows замінити чи видалити, встановлювач покаже, що зміниться, і запитає. Компоненти встановлюються у правильному порядку; помилка або пропуск одного не зупиняє інші, а наприкінці кожне вікно показує свій результат.
 
-**Спершу спробуйте:** коли ще нічого не встановлено, на першій сторінці є кнопка **Спробувати 15 хвилин без встановлення**: панель, «Пуск» і швидкі налаштування запускаються з тимчасової теки, а потім закриваються й панель завдань Windows повертається. Нічого не встановлюється.
+**Спершу спробуйте:** коли ще нічого не встановлено, у вікні є посилання **Спробувати 15 хвилин без встановлення**: панель, «Пуск» і швидкі налаштування запускаються з тимчасової теки, а потім закриваються й панель завдань Windows повертається. Нічого не встановлюється.
 
 <details>
 <summary><b>Оновлення, мова та інші примітки щодо встановлення</b></summary>
