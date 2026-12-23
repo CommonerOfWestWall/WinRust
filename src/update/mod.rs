@@ -1,4 +1,4 @@
-//! Automatic updates without a UAC prompt: a scheduled task runs `WinRust.exe autoupdate` as SYSTEM at boot and once a day.
+//! Automatic updates without a UAC prompt: a scheduled task runs `WinRust.exe autoupdate watch` as SYSTEM every hour.
 //! It reads the latest release's signed manifest (manifest.rs), downloads only the exes whose hash differs from the
 //! installed copy, checks each against the manifest and swaps it in. Nothing new is installed and no setting is changed:
 //! only files that are already in Program Files get replaced.
@@ -8,7 +8,7 @@
 use crate::*;
 mod engine;
 mod manifest;
-pub(crate) mod schedule;
+mod schedule;
 mod swap;
 use engine::{ReleaseConfig, ReleaseTransport, apply_targets, check_release, combine_outcomes, available_version, needs_update};
 use i18n::install::{ARP_KEY as ARP, autoupdate_enabled, home, self_exe, version_file};
@@ -148,8 +148,7 @@ struct CurlTransport;
 
 impl ReleaseTransport for CurlTransport {
     fn fetch(&self, url: &str, dst: &Path) -> Result<(), String> {
-        let curl = PathBuf::from(env::var("SystemRoot").unwrap_or(r"C:\Windows".into())).join(r"System32\curl.exe");
-        let o = Command::new(&curl)
+        let o = Command::new(i18n::launch::system_program("curl.exe"))
             .args(["-sSL", "--retry", "2", "--max-time", "600", "-w", "%{http_code}", "-o", &dst.to_string_lossy(), url])
             .creation_flags(0x0800_0000)
             .output()
@@ -303,6 +302,9 @@ pub(crate) fn autoupdate(approved: Option<&str>) -> Result<String, String> {
     }
     let outcome = combine_outcomes(r, own);
     if outcome.is_ok() {
+        if approved.is_some() {
+            mark_notified(&tracked_version()); // the person has just updated: no popup about the same version
+        }
         sync_updater_presence(&self_exe());
         save_state(None, outcome.as_deref().unwrap_or("Up to date"));
     } else if let Err(e) = &outcome {
@@ -392,103 +394,51 @@ fn save_state(latest: Option<&str>, note: &str) {
     let _ = i18n::install::write_update_state(now_secs(), latest, note);
 }
 
-/// Process-wide lock so only one background watcher runs at a time.
-struct WatchLock(HANDLE);
-impl WatchLock {
-    fn acquire() -> Option<Self> {
-        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
-        let name = wide(r"Global\WinRust-AutoUpdateWatch");
-        let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
-        if handle.is_null() {
-            return None;
-        }
-        match unsafe { WaitForSingleObject(handle, 0) } {
-            WAIT_OBJECT_0 | WAIT_ABANDONED => Some(Self(handle)),
-            _ => {
-                unsafe { CloseHandle(handle) };
-                None
-            }
-        }
-    }
-}
-impl Drop for WatchLock {
-    fn drop(&mut self) {
-        use windows_sys::Win32::System::Threading::ReleaseMutex;
-        unsafe {
-            ReleaseMutex(self.0);
-            CloseHandle(self.0);
-        }
-    }
-}
-
-/// Background headless loop (`WinRust.exe autoupdate watch`): no window, no tray icon.
-/// - Boot offline -> wait quietly until internet returns, then check immediately.
-/// - No update -> wait 1 hour (even if internet drops mid-hour, finish the 1-hour timer).
-/// - Timer ends offline -> stop timer and wait for internet to come back, then check immediately.
+/// One background check (`WinRust.exe autoupdate watch`, started every hour by the WinRust-update task): no window, no tray icon.
+/// Up to 0.8.8 this was a loop that never ended; the name stays because installed tasks call it.
 pub(crate) fn autoupdate_watch() -> Result<String, String> {
     if !autoupdate_enabled() {
         return Ok(t!("автообновление отключено", "autoupdate: disabled", ja: "自動更新: 無効", pt: "autoupdate: desativado", zh: "自动更新：已禁用", es: "autoupdate: desactivado", de: "autoupdate: deaktiviert", fr: "autoupdate : désactivé", tr: "autoupdate: devre dışı", tw: "自動更新：已停用", ko: "자동 업데이트: 사용 안 함", uk: "автооновлення: вимкнено").into());
     }
-    let Some(_lock) = WatchLock::acquire() else {
-        return Ok("autoupdate watch: already running".into());
-    };
-    const POLL_SECS: u64 = 15;
-    let mut phase = schedule::initial_phase(internet_online());
-    let mut notified_ver: Option<String> = None;
-    loop {
-        if !autoupdate_enabled() {
-            return Ok(t!("автообновление отключено", "autoupdate: disabled", ja: "自動更新: 無効", pt: "autoupdate: desativado", zh: "自动更新：已禁用", es: "autoupdate: desactivado", de: "autoupdate: deaktiviert", fr: "autoupdate : désactivé", tr: "autoupdate: devre dışı", tw: "自動更新：已停用", ko: "자동 업데이트: 사용 안 함", uk: "автооновлення: вимкнено").into());
+    if !internet_online() {
+        return Ok("autoupdate watch: offline".into()); // the task only knows that some network is up
+    }
+    if i18n::install::notify_only_enabled() {
+        if let Some(v) = probe_latest().inspect_err(|e| log(&format!("autoupdate watch: {e}")))? {
+            remind(&v, Some(schedule::AGAIN));
         }
-        if phase == schedule::Phase::CheckNow {
-            if !internet_online() {
-                phase = schedule::Phase::WaitForNetwork;
-                continue;
-            }
-            if i18n::install::notify_only_enabled() {
-                match probe_latest() {
-                    Ok(Some(v)) => {
-                        if notified_ver.as_deref() != Some(v.as_str()) {
-                            notified_ver = Some(v.clone());
-                            notify_user_update(&v);
-                        }
-                    }
-                    Ok(None) => {
-                        notified_ver = None;
-                    }
-                    Err(e) => {
-                        log(&format!("autoupdate watch: {e}"));
-                    }
-                }
-            } else {
-                // Default matches upstream behavior: silent background apply when Auto-update is on.
-                let ver_before = tracked_version();
-                match autoupdate(None) {
-                    Ok(m) => {
-                        notified_ver = None;
-                        let ver_after = tracked_version();
-                        if ver_after != ver_before || m.contains(".exe") {
-                            let stale = i18n::install::stale_components(&i18n::install::installed_components());
-                            if !stale.is_empty() {
-                                notify_user_update(&ver_after);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log(&format!("autoupdate watch: {e}"));
-                    }
-                }
-            }
-            phase = schedule::after_check();
-        }
-        thread::sleep(std::time::Duration::from_secs(POLL_SECS));
-        phase = schedule::step(phase, POLL_SECS, internet_online());
+        return Ok(String::new());
+    }
+    // Default matches upstream behavior: silent background apply when Auto-update is on.
+    let r = autoupdate(None);
+    if r.is_ok() && !i18n::install::stale_components(&i18n::install::installed_components()).is_empty() {
+        remind(&tracked_version(), None); // programs still run their old copy until they are restarted
+    }
+    r
+}
+
+fn notified_file() -> PathBuf {
+    home().join("notified.txt")
+}
+
+fn mark_notified(version: &str) {
+    let _ = fs::write(notified_file(), version);
+}
+
+/// Shows the popup when it is due. One that nobody could see (a game in front, nobody signed in) is tried again next hour.
+fn remind(version: &str, again: Option<std::time::Duration>) {
+    let text = fs::read_to_string(notified_file()).ok();
+    let age = fs::metadata(notified_file()).and_then(|m| m.modified()).ok().map(|t| t.elapsed().unwrap_or_default());
+    if schedule::due(text.as_deref().zip(age), version, again) && notify_user_update(version) {
+        mark_notified(version);
     }
 }
 
 /// Launches the fullscreen-safe update popup (`WinRust Updater.exe --notify <ver>`).
 /// From an interactive session it checks `is_fullscreen_or_busy()` first; from Session 0 (SYSTEM)
 /// it launches into the active console user's session so the popup itself checks fullscreen state there.
-pub(crate) fn notify_user_update(version: &str) {
+/// False when nobody saw it.
+fn notify_user_update(version: &str) -> bool {
     let exe = {
         let s = self_exe();
         let u = i18n::install::updater_exe();
@@ -501,7 +451,7 @@ pub(crate) fn notify_user_update(version: &str) {
         }
     };
     if !exe.is_file() {
-        return;
+        return false;
     }
     let mut my_session = 0u32;
     let ok = unsafe {
@@ -509,22 +459,21 @@ pub(crate) fn notify_user_update(version: &str) {
         ProcessIdToSessionId(std::process::id(), &mut my_session) != 0
     };
     if ok && my_session != 0 {
-        if i18n::install::is_fullscreen_or_busy() {
-            return;
-        }
-        let _ = Command::new(exe).args(["--notify", version]).creation_flags(0x0800_0000).spawn();
-        return;
+        return !i18n::install::is_fullscreen_or_busy() && Command::new(exe).args(["--notify", version]).creation_flags(0x0800_0000).spawn().is_ok();
     }
     // Session 0 (SYSTEM watcher): launch inside the active console user's session.
-    let _ = spawn_notify_in_console_session(&exe, version);
+    spawn_notify_in_console_session(&exe, version)
 }
+
+/// Exit code of `--notify` when a fullscreen program kept the popup away.
+pub(crate) const NOTIFY_SUPPRESSED: u32 = 3;
 
 fn spawn_notify_in_console_session(exe: &Path, version: &str) -> bool {
     use windows_sys::Win32::{
         Security::{DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ALL_ACCESS, TokenLinkedToken, TokenPrimary},
         System::{
             RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
-            Threading::{CREATE_NO_WINDOW, CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW},
+            Threading::{CREATE_NO_WINDOW, CreateProcessAsUserW, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject},
         },
     };
     unsafe {
@@ -561,42 +510,16 @@ fn spawn_notify_in_console_session(exe: &Path, version: &str) -> bool {
         let mut pi: PROCESS_INFORMATION = zeroed();
         let started = CreateProcessAsUserW(prim, null(), cmd.as_mut_ptr(), null(), null(), 0, CREATE_NO_WINDOW, null(), null(), &si, &mut pi) != 0;
         CloseHandle(prim);
-        if started {
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
+        if !started {
+            return false;
         }
-        started
+        let mut code = 0;
+        WaitForSingleObject(pi.hProcess, 60_000); // the popup closes itself after 20 s
+        GetExitCodeProcess(pi.hProcess, &mut code);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        code != NOTIFY_SUPPRESSED
     }
-}
-
-/// Debug watcher for PowerShell testing: uses a short `interval_secs` (e.g. 10) instead of 3600
-/// and prints every connectivity/timer transition live without installing anything.
-#[cfg(debug_assertions)]
-pub(crate) fn autoupdate_watch_debug(interval_secs: u64, mut say: impl FnMut(&str)) -> Result<String, String> {
-    let interval = interval_secs.max(3);
-    let poll = (interval / 5).clamp(1, 5);
-    let mut online = internet_online();
-    let mut phase = schedule::initial_phase(online);
-    say(&format!("debug-watch: interval={interval}s poll={poll}s online={online} start={phase:?}"));
-    for tick in 1..=200 {
-        if phase == schedule::Phase::CheckNow {
-            if !online {
-                phase = schedule::Phase::WaitForNetwork;
-                say(&format!("[tick {tick}] OFFLINE -> WaitForNetwork (stopped timer)"));
-            } else {
-                let res = probe_latest();
-                say(&format!("[tick {tick}] ONLINE CheckNow -> {res:?}"));
-                phase = schedule::Phase::WaitTimer { remaining_secs: interval };
-                say(&format!("[tick {tick}] -> WaitTimer({interval}s)"));
-            }
-        }
-        thread::sleep(std::time::Duration::from_secs(poll));
-        online = internet_online();
-        let next = schedule::step(phase, poll, online);
-        say(&format!("[tick {tick}] online={online} {phase:?} -> {next:?}"));
-        phase = next;
-    }
-    Ok("debug-watch: finished".into())
 }
 
 pub(crate) fn probe_latest() -> Result<Option<String>, String> {
@@ -755,8 +678,8 @@ fn register_watch_task() -> Result<(), String> {
     } else {
         self_exe()
     };
-    // SYSTEM: writes Program Files without asking. Starts silently at boot and runs the network-aware hourly loop (no tray icon).
-    crate::task::Task { name: TASK, exe: &watch_exe, args: "autoupdate watch", user: None, highest: true, when: crate::task::When::BootWatch }.register()
+    // SYSTEM: writes Program Files without asking. The minute differs from PC to PC, so they do not all ask GitHub at once.
+    crate::task::Task { name: TASK, exe: &watch_exe, args: "autoupdate watch", user: None, highest: true, when: crate::task::When::Hourly(now_secs() / 60 % 60) }.register()
 }
 
 fn enable() -> Result<(), String> {

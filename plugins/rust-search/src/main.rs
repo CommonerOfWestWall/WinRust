@@ -294,8 +294,10 @@ struct Shared {
     idx: Index,
     jid: u64,
     usn: i64,
-    dirty: bool, // changed since the last snapshot
+    saved: i64, // journal position of the last snapshot; UNSAVED = there is none that fits
 }
+
+const UNSAVED: i64 = i64::MIN;
 
 /// Applies journal changes to the shared index. Returns only when the journal can no longer be followed.
 fn tail(drive: char, sh: &Mutex<Shared>) {
@@ -331,7 +333,6 @@ fn tail(drive: char, sh: &Mutex<Shared>) {
                     g.idx.insert(frn, parent, &name);
                 }
             });
-            g.dirty = true;
         }
         g.usn = usn;
     }
@@ -358,7 +359,7 @@ fn maintain(drive: char, sh: Arc<Mutex<Shared>>) {
                 r
             }) {
                 Ok((idx, j)) => {
-                    *sh.lock().unwrap() = Shared { idx, jid: j.UsnJournalID, usn: j.NextUsn, dirty: true };
+                    *sh.lock().unwrap() = Shared { idx, jid: j.UsnJournalID, usn: j.NextUsn, saved: UNSAVED };
                     eprintln!("{}", winrust_common::t!("index rebuilt", "index rebuilt", tw: "已重建索引", uk: "індекс перебудовано"));
                     break;
                 }
@@ -384,27 +385,33 @@ fn load_saved(drive: char, j: &USN_JOURNAL_DATA_V0) -> Option<(Index, i64)> {
     (jid == j.UsnJournalID && usn >= j.FirstUsn && usn <= j.NextUsn).then_some((idx, usn))
 }
 
-/// Only the periodic writer calls this. Consume the dirty flag while the journal position and
-/// names are consistent. A newer journal event sets it again, even if the older save succeeds.
-fn save_with(sh: &Mutex<Shared>, persist: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
+/// How far the journal may run ahead of the snapshot. A start replays that much, so a snapshot (tens of MB) is due only when
+/// the replay gets long or the journal (32 MB by default) could wrap past it, not after every new file.
+fn save_step(journal_max: u64) -> i64 {
+    (journal_max / 2).min(16 << 20) as i64
+}
+
+/// Only the periodic writer calls this. Names and journal position are taken together, so events that arrive during
+/// the write are simply replayed from the snapshot's position.
+fn save_with(sh: &Mutex<Shared>, step: i64, persist: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
     let mut bytes = Vec::new();
     {
         let mut g = sh.lock().unwrap();
-        if !g.dirty {
+        if g.usn.saturating_sub(g.saved) < step {
             return Ok(());
         }
-        // Reserve exactly one snapshot, transiently. A failed allocation leaves the index dirty.
+        // Reserve exactly one snapshot, transiently. A failed allocation leaves the save due.
         bytes.try_reserve_exact(48 + 12 * g.idx.ents.len() + g.idx.arena.len()).map_err(io::Error::other)?;
         g.idx.write_to(&mut bytes, g.jid, g.usn)?;
-        g.dirty = false;
+        g.saved = g.usn;
     }
-    persist(&bytes).inspect_err(|_| sh.lock().unwrap().dirty = true)
+    persist(&bytes).inspect_err(|_| sh.lock().unwrap().saved = UNSAVED)
 }
 
 /// Queries and journal updates can run while the filesystem writes and renames the snapshot.
-fn save(drive: char, sh: &Mutex<Shared>) {
+fn save(drive: char, sh: &Mutex<Shared>, step: i64) {
     let Some(path) = index_path(drive) else { return };
-    let r = save_with(sh, |bytes| {
+    let r = save_with(sh, step, |bytes| {
         let tmp = path.with_extension("tmp");
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(&tmp, bytes)?;
@@ -595,13 +602,14 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     };
     unsafe { CloseHandle(h) };
     eprintln!("{how} {} entries in {:?}, serving {}", idx.len(), t.elapsed(), pipe_name(drive));
-    let idx = Arc::new(Mutex::new(Shared { idx, jid: j.UsnJournalID, usn, dirty: how == "scanned" }));
+    let idx = Arc::new(Mutex::new(Shared { idx, jid: j.UsnJournalID, usn, saved: if how == "scanned" { UNSAVED } else { usn } }));
 
     let sh = idx.clone();
     thread::spawn(move || maintain(drive, sh));
     let sh = idx.clone();
+    let step = save_step(j.MaximumSize);
     thread::spawn(move || loop {
-        save(drive, &sh);
+        save(drive, &sh, step);
         thread::sleep(SAVE_EVERY);
     });
 
@@ -883,23 +891,29 @@ mod tests {
 
     #[test]
     fn saving_does_not_hold_index_lock_or_lose_journal_changes() {
-        let sh = Mutex::new(Shared { idx: sample(), jid: 42, usn: 100, dirty: true });
-        save_with(&sh, |bytes| {
+        let sh = Mutex::new(Shared { idx: sample(), jid: 42, usn: 100, saved: UNSAVED });
+        save_with(&sh, 50, |bytes| {
             let (_, jid, usn) = Index::read_from(bytes).unwrap();
             assert_eq!((jid, usn), (42, 100));
             let mut g = sh.try_lock().expect("queries must run during disk I/O");
-            g.usn += 1;
-            g.dirty = true;
+            g.usn += 49;
             Ok(())
         }).unwrap();
-        assert!(sh.lock().unwrap().dirty);
-        assert!(save_with(&sh, |_| Err(io::Error::other("disk full"))).is_err());
-        assert!(sh.lock().unwrap().dirty);
-        save_with(&sh, |bytes| {
-            assert_eq!(Index::read_from(bytes).unwrap().2, 101);
+        save_with(&sh, 50, |_| panic!("written although the journal is only 49 bytes ahead")).unwrap();
+        sh.lock().unwrap().usn += 1;
+        assert!(save_with(&sh, 50, |_| Err(io::Error::other("disk full"))).is_err());
+        save_with(&sh, 50, |bytes| {
+            assert_eq!(Index::read_from(bytes).unwrap().2, 150, "a failed write is tried again");
             Ok(())
         }).unwrap();
-        save_with(&sh, |_| panic!("clean index was written twice")).unwrap();
+        save_with(&sh, 50, |_| panic!("the same index was written twice")).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_is_due_before_the_journal_can_wrap() {
+        assert_eq!(save_step(32 << 20), 16 << 20);
+        assert_eq!(save_step(1 << 30), 16 << 20, "a long replay would slow the start");
+        assert_eq!(save_step(4 << 20), 2 << 20);
     }
 
     #[test]

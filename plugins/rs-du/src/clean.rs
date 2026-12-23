@@ -1,9 +1,11 @@
 // Cleaner for ordinary users: every item says what it is, how risky it is and how it goes away.
 // Safe/Rebuild items regenerate on their own and are picked by default; Ask items (old files, recycle bin, Windows.old)
 // are only removed when chosen. Files go to a per-drive quarantine for 30 days (`--restore`, `--purge`).
+// The component store and the hibernation file are Windows' own: DISM and powercfg shrink them, no file is touched here.
 // shortcuts: Windows.old/SoftwareDistribution may need ownership rights (reported as "partly kept");
 // leftovers of uninstalled programs in AppData are not detected; no restore point is created (quarantine instead).
 use super::*;
+use winrust_common::{files::{TEMP_AGE, clean_dir, dir_bytes}, launch::system_program};
 use std::{cmp::Reverse, time::{Duration, SystemTime, UNIX_EPOCH}};
 use windows_sys::Win32::System::Console::{ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleMode};
 
@@ -12,11 +14,35 @@ const QUAR_DAYS: u64 = 30;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Risk { Safe, Rebuild, Ask }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum How { Wipe, Remove, Quarantine }
+enum How { Wipe, WipeOld, Remove, Quarantine, Components, Hibernation }
 
 struct Item { risk: Risk, how: How, label: String, note: &'static str, paths: Vec<PathBuf>, bytes: u64 }
 
 fn size_of(p: &Path) -> u64 { if p.is_dir() { dir_size(p) } else { p.metadata().map_or(0, |m| m.len()) } }
+
+/// What cleaning the item would give back at `p`.
+fn measure(how: How, p: &Path) -> u64 {
+    match how {
+        How::WipeOld => dir_bytes(p, TEMP_AGE),
+        How::Hibernation => size_of(p) / 2, // a full file is 40% of the RAM, a reduced one 20%
+        How::Components => 0, // only DISM knows, and asking it takes minutes
+        _ => size_of(p),
+    }
+}
+
+fn free_space(drive: char) -> u64 {
+    let root: Vec<u16> = format!("{drive}:\\\0").encode_utf16().collect();
+    let mut free = 0;
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(root.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    free
+}
+
+fn system_tool(name: &str, args: &[&str]) -> bool {
+    std::process::Command::new(system_program(name)).args(args).status().is_ok_and(|s| s.success())
+}
+
+/// NtfsDisableLastAccessUpdate: the low bit is "off", the others say who decided it. Unset = Windows' default, on.
+fn records_access(value: Option<u32>) -> bool { value.is_none_or(|v| v & 1 == 0) }
 
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
@@ -44,7 +70,7 @@ fn rules() -> Vec<Item> {
     let mut v: Vec<Item> = vec![];
     let mut add = |risk, label: &str, note, paths: Vec<PathBuf>| v.push(Item { risk, how: How::Wipe, label: label.into(), note, paths, bytes: 0 });
 
-    add(Risk::Safe, t!("Временные файлы", "Temporary files", ja: "一時ファイル", pt: "Arquivos temporários", zh: "临时文件", es: "Archivos temporales", de: "Temporäre Dateien", fr: "Fichiers temporaires", tr: "Geçici dosyalar", tw: "暫存檔", uk: "Тимчасові файли"), t!("Мусор от программ и установщиков. Программы создадут нужное заново.", "Junk left by programs and installers. Programs will recreate what they need.", ja: "プログラムやインストーラーが残した不要ファイルです。必要なものはプログラムが再作成します。", pt: "Lixo deixado por programas e instaladores. Os programas recriam o que precisarem.", zh: "程序和安装程序留下的垃圾文件。程序会重新创建所需内容。", es: "Restos que dejan los programas y los instaladores. Los programas vuelven a crear lo que necesitan.", de: "Überreste von Programmen und Installationsprogrammen. Programme erstellen bei Bedarf neu, was sie brauchen.", fr: "Fichiers inutiles laissés par les programmes et les installeurs. Les programmes recréeront ce dont ils ont besoin.", tr: "Programların ve kurucuların bıraktığı kalıntılar. Gerekeni yeniden oluştururlar.", tw: "程式與安裝程式留下的垃圾檔案。程式需要時會自行重新建立。", uk: "Залишки від програм та інсталяторів. Програми створять потрібне знову."),
+    add(Risk::Safe, t!("Временные файлы", "Temporary files", ja: "一時ファイル", pt: "Arquivos temporários", zh: "临时文件", es: "Archivos temporales", de: "Temporäre Dateien", fr: "Fichiers temporaires", tr: "Geçici dosyalar", tw: "暫存檔", uk: "Тимчасові файли"), t!("Мусор от программ и установщиков. Программы создадут нужное заново. Файлы моложе суток остаются.", "Junk left by programs and installers. Programs will recreate what they need. Files younger than a day stay.", ja: "プログラムやインストーラーが残した不要ファイルです。必要なものはプログラムが再作成します。1 日以内のファイルは残します。", pt: "Lixo deixado por programas e instaladores. Os programas recriam o que precisarem. Arquivos com menos de um dia ficam.", zh: "程序和安装程序留下的垃圾文件。程序会重新创建所需内容。不到一天的文件会保留。", es: "Restos que dejan los programas y los instaladores. Los programas vuelven a crear lo que necesitan. Los archivos de menos de un día se conservan.", de: "Überreste von Programmen und Installationsprogrammen. Programme erstellen bei Bedarf neu, was sie brauchen. Dateien, die jünger als ein Tag sind, bleiben.", fr: "Fichiers inutiles laissés par les programmes et les installeurs. Les programmes recréeront ce dont ils ont besoin. Les fichiers de moins d’un jour sont conservés.", tr: "Programların ve kurucuların bıraktığı kalıntılar. Gerekeni yeniden oluştururlar. Bir günden yeni dosyalar kalır.", tw: "程式與安裝程式留下的垃圾檔案。程式需要時會自行重新建立。未滿一天的檔案會保留。", uk: "Залишки від програм та інсталяторів. Програми створять потрібне знову. Файли, молодші за добу, залишаються."),
         [var("TEMP").into_iter().collect::<Vec<_>>(), at(&win, &["Temp"])].concat());
     add(Risk::Safe, t!("Отчёты об ошибках и дампы падений", "Error reports and crash dumps", ja: "エラーレポートとクラッシュダンプ", pt: "Relatórios de erros e despejos de falhas", zh: "错误报告和崩溃转储", es: "Informes de errores y volcados de bloqueo", de: "Fehlerberichte und Absturzabbilder", fr: "Rapports d’erreurs et vidages sur incident", tr: "Hata raporları ve çökme dökümleri", tw: "錯誤報告與損毀傾印", uk: "Звіти про помилки та дампи збоїв"), t!("Данные о сбоях программ для разработчиков. Вам они не нужны.", "Program crash data for developers. You do not need it.", ja: "開発者向けのプログラムのクラッシュデータです。通常は不要です。", pt: "Dados de falhas de programas para desenvolvedores. Você não precisa deles.", zh: "供开发者使用的程序崩溃数据。你不需要它。", es: "Datos de bloqueos de programas para sus desarrolladores. No los necesitas.", de: "Absturzdaten von Programmen für Entwickler. Sie brauchen sie nicht.", fr: "Données de plantage des programmes destinées aux développeurs. Vous n’en avez pas besoin.", tr: "Geliştiriciler için program çökme verileri. Bunlara ihtiyacın yok.", tw: "供開發人員使用的程式當機資料。您不需要這些檔案。", uk: "Дані про збої програм для розробників. Вам вони не потрібні."),
         [at(&pdata, &["Microsoft/Windows/WER/ReportArchive", "Microsoft/Windows/WER/ReportQueue"]), at(&local, &["CrashDumps"]), at(&win, &["Minidump"])].concat());
@@ -70,6 +96,7 @@ fn rules() -> Vec<Item> {
     add(Risk::Rebuild, t!("Steam: кеш браузера", "Steam: browser cache", ja: "Steam: ブラウザー キャッシュ", pt: "Steam: cache do navegador", zh: "Steam：浏览器缓存", es: "Steam: caché del navegador", de: "Steam: Browser-Cache", fr: "Steam : cache du navigateur", tr: "Steam: tarayıcı önbelleği", tw: "Steam：瀏覽器快取", uk: "Steam: кеш браузера"), t!("Кеш встроенного браузера Steam. Игры не затрагиваются.", "Cache of Steam's built-in browser. Games are not touched.", ja: "Steam 内蔵ブラウザーのキャッシュです。ゲームには影響しません。", pt: "Cache do navegador integrado do Steam. Os jogos não são afetados.", zh: "Steam 内置浏览器的缓存。不会影响游戏。", es: "Caché del navegador integrado de Steam. No se tocan los juegos.", de: "Cache des in Steam eingebauten Browsers. Spiele bleiben unberührt.", fr: "Cache du navigateur intégré à Steam. Les jeux ne sont pas concernés.", tr: "Steam'in yerleşik tarayıcısının önbelleği. Oyunlara dokunulmaz.", tw: "Steam 內建瀏覽器的快取。不會影響遊戲檔案。", uk: "Кеш вбудованого браузера Steam. Ігри не зачіпаються."), at(&local, &["Steam/htmlcache"]));
     add(Risk::Rebuild, t!("Кеши программистов (cargo, npm, pip, NuGet)", "Developer caches (cargo, npm, pip, NuGet)", ja: "開発者向けキャッシュ (cargo、npm、pip、NuGet)", pt: "Caches de desenvolvedor (cargo, npm, pip, NuGet)", zh: "开发者缓存（cargo、npm、pip、NuGet）", es: "Cachés de desarrollo (cargo, npm, pip, NuGet)", de: "Entwickler-Caches (cargo, npm, pip, NuGet)", fr: "Caches de développement (cargo, npm, pip, NuGet)", tr: "Geliştirici önbellekleri (cargo, npm, pip, NuGet)", tw: "開發人員快取（cargo、npm、pip、NuGet）", uk: "Кеші розробників (cargo, npm, pip, NuGet)"), t!("Скачанные пакеты. Загрузятся снова при следующей сборке.", "Downloaded packages. They download again on the next build.", ja: "ダウンロード済みのパッケージです。次回のビルドで再ダウンロードされます。", pt: "Pacotes baixados. Eles são baixados de novo na próxima compilação.", zh: "已下载的软件包。下次构建时会重新下载。", es: "Paquetes descargados. Se vuelven a descargar en la próxima compilación.", de: "Heruntergeladene Pakete. Sie werden beim nächsten Build erneut heruntergeladen.", fr: "Paquets téléchargés. Ils seront téléchargés à nouveau à la prochaine compilation.", tr: "İndirilen paketler. Sonraki derlemede yeniden indirilir.", tw: "已下載的套件。下次建置時會重新下載。", uk: "Завантажені пакети. Завантажаться знову під час наступної збірки."),
         [at(&home, &[".cargo/registry/cache", ".cargo/registry/src"]), at(&local, &["npm-cache", "pip/cache", "NuGet/v3-cache"]), at(&roam, &["npm-cache"])].concat());
+    v[0].how = How::WipeOld; // the temporary files
     if let Some(w) = win.as_ref().and_then(|w| w.parent()) {
         v.push(Item { risk: Risk::Ask, how: How::Remove, label: t!("Windows.old (прежняя версия Windows)", "Windows.old (previous Windows version)", ja: "Windows.old (以前の Windows)", pt: "Windows.old (versão anterior do Windows)", zh: "Windows.old（以前的 Windows 版本）", es: "Windows.old (versión anterior de Windows)", de: "Windows.old (vorherige Windows-Version)", fr: "Windows.old (version précédente de Windows)", tr: "Windows.old (önceki Windows sürümü)", tw: "Windows.old（舊版 Windows）", uk: "Windows.old (попередня версія Windows)").into(),
             note: t!("Нужна только для отката на старую Windows.", "Only needed to roll back to the old Windows.", ja: "以前の Windows に戻すときにのみ必要です。", pt: "Necessário apenas para voltar ao Windows anterior.", zh: "仅在回滚到旧版 Windows 时才需要。", es: "Solo hace falta para volver al Windows anterior.", de: "Wird nur zum Zurücksetzen auf das alte Windows benötigt.", fr: "Nécessaire uniquement pour restaurer l’ancienne version de Windows.", tr: "Yalnızca eski Windows sürümüne dönmek için gerekli.", tw: "僅在回復至舊版 Windows 時需要。", uk: "Потрібна лише для відкату до старої Windows."), paths: vec![w.join("Windows.old")], bytes: 0 });
@@ -121,15 +148,32 @@ fn big_old(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, skip:
         .filter(|(id, r)| !r.dir && tot.get(*id).is_some_and(|&s| s >= 1 << 30) && r.name.rsplit_once('.').is_some_and(|(_, e)| EXT.contains(&e.to_lowercase().as_str())))
         .map(|(&id, _)| (tot[&id], id)).collect();
     c.sort_by_key(|&(s, _)| Reverse(s));
+    let note = if records_access(winrust_common::reg::get_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisableLastAccessUpdate")) {
+        t!("Большой файл, который давно не открывали.", "A large file that has not been opened for a long time.", ja: "長期間開かれていない大きなファイルです。", pt: "Um arquivo grande que não é aberto há muito tempo.", zh: "很久没有打开过的大文件。", es: "Un archivo grande que no se abre desde hace mucho.", de: "Eine große Datei, die lange nicht geöffnet wurde.", fr: "Fichier volumineux qui n’a pas été ouvert depuis longtemps.", tr: "Uzun süredir açılmamış büyük bir dosya.", tw: "很久沒有開啟過的大型檔案。", uk: "Великий файл, який давно не відкривали.")
+    } else {
+        t!("Большой файл, который давно не менялся. Открывали ли его, неизвестно: Windows не записывает время доступа.", "A large file that has not changed for a long time. Whether it was opened is unknown: Windows does not record access times here.", ja: "長期間変更されていない大きなファイルです。Windows がアクセス日時を記録していないため、開かれたかどうかは不明です。", pt: "Um arquivo grande que não muda há muito tempo. Não dá para saber se foi aberto: o Windows não registra a hora de acesso aqui.", zh: "很久没有更改过的大文件。是否打开过未知：Windows 未记录访问时间。", es: "Un archivo grande que no cambia desde hace mucho. No se sabe si se abrió: Windows no registra aquí la hora de acceso.", de: "Eine große Datei, die lange nicht geändert wurde. Ob sie geöffnet wurde, ist unbekannt: Windows zeichnet hier keine Zugriffszeiten auf.", fr: "Fichier volumineux qui n’a pas changé depuis longtemps. Impossible de savoir s’il a été ouvert : Windows n’enregistre pas les dates d’accès ici.", tr: "Uzun süredir değişmemiş büyük bir dosya. Açılıp açılmadığı bilinmiyor: Windows burada erişim zamanını kaydetmiyor.", tw: "很久沒有變更過的大型檔案。是否開啟過不得而知：Windows 未記錄存取時間。", uk: "Великий файл, який давно не змінювався. Чи відкривали його, невідомо: Windows не записує час доступу.")
+    };
     let mut out = vec![];
     for (s, id) in c {
         let p = PathBuf::from(path_of(recs, id, drive).0);
         let low = p.to_string_lossy().to_lowercase();
         if !low[3..].starts_with("users\\") || NO.iter().any(|k| low.contains(k)) || skip.contains(&p) || !p.metadata().is_ok_and(|m| quiet_for(&m, 180)) { continue; }
-        out.push(Item { risk: Risk::Ask, how: How::Quarantine, label: p.to_string_lossy().into(), note: t!("Большой файл, который давно не открывали.", "A large file that has not been opened for a long time.", ja: "長期間開かれていない大きなファイルです。", pt: "Um arquivo grande que não é aberto há muito tempo.", zh: "很久没有打开过的大文件。", es: "Un archivo grande que no se abre desde hace mucho.", de: "Eine große Datei, die lange nicht geöffnet wurde.", fr: "Fichier volumineux qui n’a pas été ouvert depuis longtemps.", tr: "Uzun süredir açılmamış büyük bir dosya.", tw: "很久沒有開啟過的大型檔案。", uk: "Великий файл, який давно не відкривали."), paths: vec![p], bytes: s });
+        out.push(Item { risk: Risk::Ask, how: How::Quarantine, label: p.to_string_lossy().into(), note, paths: vec![p], bytes: s });
         if out.len() == 15 { break; }
     }
     out
+}
+
+/// What only Windows itself can shrink, on the drive it runs from.
+fn system_items(drive: char) -> Vec<Item> {
+    let Some(win) = env::var_os("SystemRoot").map(PathBuf::from).filter(|w| w.to_string_lossy().chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&drive))) else { return vec![] };
+    let mut v = vec![Item { risk: Risk::Ask, how: How::Components, label: t!("Старые версии компонентов Windows (WinSxS)", "Old versions of Windows components (WinSxS)", ja: "Windows コンポーネントの古いバージョン (WinSxS)", pt: "Versões antigas de componentes do Windows (WinSxS)", zh: "Windows 组件的旧版本 (WinSxS)", es: "Versiones antiguas de componentes de Windows (WinSxS)", de: "Alte Versionen von Windows-Komponenten (WinSxS)", fr: "Anciennes versions des composants de Windows (WinSxS)", tr: "Windows bileşenlerinin eski sürümleri (WinSxS)", tw: "Windows 元件的舊版本 (WinSxS)", uk: "Старі версії компонентів Windows (WinSxS)").into(),
+        note: t!("Остались после обновлений, вернуться к ним будет нельзя. Чистит сама Windows (DISM), это занимает несколько минут.", "Left behind by updates; you can no longer go back to them. Windows cleans them itself (DISM), which takes several minutes.", ja: "更新後に残ったもので、削除すると元に戻せません。Windows 自身 (DISM) が削除し、数分かかります。", pt: "Sobraram de atualizações; não será possível voltar a elas. O próprio Windows (DISM) limpa, o que leva alguns minutos.", zh: "更新后留下的内容，清理后无法再回退。由 Windows 自身 (DISM) 清理，需要几分钟。", es: "Quedaron tras las actualizaciones; ya no se podrá volver a ellas. Las limpia el propio Windows (DISM) y tarda varios minutos.", de: "Reste von Updates; ein Zurück zu ihnen gibt es dann nicht mehr. Windows räumt selbst auf (DISM), das dauert mehrere Minuten.", fr: "Restes des mises à jour ; il ne sera plus possible d’y revenir. Windows les nettoie lui-même (DISM), ce qui prend plusieurs minutes.", tr: "Güncellemelerden kalanlar; artık bunlara geri dönülemez. Windows kendisi temizler (DISM), birkaç dakika sürer.", tw: "更新後留下的內容，清理後無法再復原。由 Windows 本身 (DISM) 清理，需要幾分鐘。", uk: "Лишилися після оновлень, повернутися до них буде неможливо. Чистить сама Windows (DISM), це триває кілька хвилин."), paths: vec![win.join("WinSxS")], bytes: 0 }];
+    if winrust_common::power::can_hibernate() {
+        v.push(Item { risk: Risk::Ask, how: How::Hibernation, label: t!("Файл гибернации: уменьшить вдвое", "Hibernation file: halve it", ja: "休止状態ファイル: 半分に縮小", pt: "Arquivo de hibernação: reduzir à metade", zh: "休眠文件：缩小一半", es: "Archivo de hibernación: reducirlo a la mitad", de: "Ruhezustandsdatei: halbieren", fr: "Fichier de veille prolongée : le réduire de moitié", tr: "Hazırda bekletme dosyası: yarıya indir", tw: "休眠檔案：縮小一半", uk: "Файл гібернації: зменшити вдвічі").into(),
+            note: t!("Быстрый запуск останется, а гибернация пропадёт: ноутбук с севшей батареей выключится, и несохранённое потеряется. Вернуть: powercfg /h /type full.", "Fast Startup stays, hibernation goes: a laptop whose battery runs out turns off and unsaved work is lost. To undo: powercfg /h /type full.", ja: "高速スタートアップは残りますが、休止状態は使えなくなります。バッテリーが切れたノート PC は電源が切れ、保存していない作業は失われます。元に戻す: powercfg /h /type full", pt: "A Inicialização Rápida continua, a hibernação some: um notebook sem bateria desliga e o que não foi salvo se perde. Para desfazer: powercfg /h /type full.", zh: "快速启动保留，但休眠不再可用：笔记本电量耗尽时会直接关机，未保存的内容会丢失。恢复：powercfg /h /type full", es: "El inicio rápido se mantiene, la hibernación desaparece: un portátil sin batería se apaga y se pierde lo no guardado. Para deshacerlo: powercfg /h /type full.", de: "Der Schnellstart bleibt, der Ruhezustand entfällt: Ein Laptop mit leerem Akku schaltet sich aus, nicht Gespeichertes geht verloren. Rückgängig: powercfg /h /type full.", fr: "Le démarrage rapide reste, la veille prolongée disparaît : un portable à la batterie vide s’éteint et le travail non enregistré est perdu. Pour annuler : powercfg /h /type full.", tr: "Hızlı Başlatma kalır, hazırda bekletme gider: pili biten dizüstü kapanır ve kaydedilmemiş işler kaybolur. Geri almak için: powercfg /h /type full.", tw: "快速啟動會保留，但無法再使用休眠：筆電電量耗盡時會直接關機，未儲存的內容會遺失。還原：powercfg /h /type full", uk: "Швидкий запуск залишиться, а гібернація зникне: ноутбук із розрядженою батареєю вимкнеться, і незбережене буде втрачено. Повернути: powercfg /h /type full."), paths: vec![PathBuf::from(format!("{drive}:\\hiberfil.sys"))], bytes: 0 });
+    }
+    v
 }
 
 fn vt() -> bool {
@@ -251,10 +295,11 @@ pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, app
     let skip = dl.as_ref().map(|d| d.paths.clone()).unwrap_or_default();
     items.extend(dl);
     items.extend(big_old(recs, tot, drive, &skip));
+    items.extend(system_items(drive));
     items.retain_mut(|i| {
         i.paths.retain(|p| p.exists());
-        if i.bytes == 0 { i.bytes = i.paths.iter().map(|p| size_of(p)).sum(); }
-        i.bytes >= 1 << 20 // crumbs (an "empty" recycle bin is 987 bytes) are noise
+        if i.bytes == 0 { i.bytes = i.paths.iter().map(|p| measure(i.how, p)).sum(); }
+        i.how == How::Components || i.bytes >= 1 << 20 // crumbs (an "empty" recycle bin is 987 bytes) are noise
     });
     items.sort_by_key(|i| (i.risk as u8, Reverse(i.bytes)));
 
@@ -270,8 +315,8 @@ pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, app
                 Risk::Ask => t!("ТОЛЬКО ПО ВАШЕМУ ВЫБОРУ: проверьте, что это вам не нужно", "YOUR CHOICE ONLY: make sure you do not need this", ja: "ご自身で判断: 不要かどうか確認してください", pt: "SÓ VOCÊ DECIDE: confirme que você não precisa disso", zh: "仅由你决定：请确认你不需要此项", es: "SOLO SI TÚ LO DECIDES: asegúrate de que no lo necesitas", de: "NUR NACH IHRER WAHL: Stellen Sie sicher, dass Sie das nicht brauchen", fr: "À VOUS DE DÉCIDER : vérifiez que vous n’en avez pas besoin", tr: "YALNIZCA SENİN KARARIN: buna gerçekten ihtiyacın olmadığından emin ol", tw: "自行決定：請確認您不再需要此項目", uk: "ЛИШЕ НА ВАШ РОЗСУД: переконайтеся, що це вам не потрібно"),
             });
         }
-        let fate = match (i.risk, i.how) { (Risk::Ask, How::Quarantine) => t!(" Уйдёт в карантин на 30 дней, можно вернуть (rs-du --restore).", " It goes to quarantine for 30 days and can be restored (rs-du --restore).", ja: "30 日間は隔離され、復元できます (rs-du --restore)。", pt: " Vai para a quarentena por 30 dias e pode ser restaurado (rs-du --restore).", zh: " 会进入隔离区保留 30 天，可以恢复（rs-du --restore）。", es: " Va a cuarentena durante 30 días y se puede restaurar (rs-du --restore).", de: " Es kommt für 30 Tage in die Quarantäne und kann wiederhergestellt werden (rs-du --restore).", fr: " Il est mis en quarantaine pendant 30 jours et peut être restauré (rs-du --restore).", tr: " 30 gün karantinada tutulur ve geri yüklenebilir (rs-du --restore).", tw: " 將移至隔離區保留 30 天，可透過 rs-du --restore 還原。", uk: " Переміститься до карантину на 30 днів, можна відновити (rs-du --restore)."), (Risk::Ask, _) => t!(" Удалится навсегда.", " It is deleted permanently.", ja: "完全に削除されます。", pt: " É excluído permanentemente.", zh: " 将永久删除。", es: " Se elimina de forma permanente.", de: " Es wird dauerhaft gelöscht.", fr: " Il est SUPPRIMÉ DÉFINITIVEMENT.", tr: " Kalıcı olarak silinir.", tw: " 將永久刪除。", uk: " Буде видалено назавжди."), _ => "" };
-        println!("{:>3}. {:>9}  {}\n{:>16}{}{fate}", n + 1, human(i.bytes), i.label, "", i.note);
+        let fate = match (i.risk, i.how) { (Risk::Ask, How::Quarantine) => t!(" Уйдёт в карантин на 30 дней, можно вернуть (rs-du --restore).", " It goes to quarantine for 30 days and can be restored (rs-du --restore).", ja: "30 日間は隔離され、復元できます (rs-du --restore)。", pt: " Vai para a quarentena por 30 dias e pode ser restaurado (rs-du --restore).", zh: " 会进入隔离区保留 30 天，可以恢复（rs-du --restore）。", es: " Va a cuarentena durante 30 días y se puede restaurar (rs-du --restore).", de: " Es kommt für 30 Tage in die Quarantäne und kann wiederhergestellt werden (rs-du --restore).", fr: " Il est mis en quarantaine pendant 30 jours et peut être restauré (rs-du --restore).", tr: " 30 gün karantinada tutulur ve geri yüklenebilir (rs-du --restore).", tw: " 將移至隔離區保留 30 天，可透過 rs-du --restore 還原。", uk: " Переміститься до карантину на 30 днів, можна відновити (rs-du --restore)."), (Risk::Ask, How::Wipe | How::Remove) => t!(" Удалится навсегда.", " It is deleted permanently.", ja: "完全に削除されます。", pt: " É excluído permanentemente.", zh: " 将永久删除。", es: " Se elimina de forma permanente.", de: " Es wird dauerhaft gelöscht.", fr: " Il est SUPPRIMÉ DÉFINITIVEMENT.", tr: " Kalıcı olarak silinir.", tw: " 將永久刪除。", uk: " Буде видалено назавжди."), _ => "" };
+        println!("{:>3}. {:>9}  {}\n{:>16}{}{fate}", n + 1, if i.how == How::Components { "?".into() } else { human(i.bytes) }, i.label, "", i.note);
     }
     let mut sel: Vec<bool> = items.iter().map(|i| all || if safe_only { i.risk == Risk::Safe } else { i.risk != Risk::Ask }).collect();
     let sum = |sel: &[bool]| -> u64 { items.iter().zip(sel).filter(|(_, s)| **s).map(|(i, _)| i.bytes).sum() };
@@ -291,14 +336,27 @@ pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, app
     }
     let (stamp, mut seq, mut freed, mut held) = (now(), 0, 0u64, 0u64);
     for (i, _) in items.iter().zip(&sel).filter(|(_, s)| **s) {
+        if matches!(i.how, How::Components | How::Hibernation) {
+            let before = free_space(drive);
+            let ok = if i.how == How::Components {
+                system_tool("dism.exe", &["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
+            } else {
+                // a size somebody set by hand keeps the file full until it is reset
+                system_tool("powercfg.exe", &["/h", "/type", "reduced"]) || (system_tool("powercfg.exe", &["/h", "/size", "0"]) && system_tool("powercfg.exe", &["/h", "/type", "reduced"]))
+            };
+            if ok { freed += free_space(drive).saturating_sub(before); } else { println!("{}", tf!("не удалось убрать: {}", "could not remove: {}", ja: "削除できませんでした: {}", pt: "não foi possível remover: {}", zh: "无法移除：{}", es: "no se pudo eliminar: {}", de: "konnte nicht entfernt werden: {}", fr: "impossible de supprimer : {}", tr: "kaldırılamadı: {}", tw: "無法移除：{}", uk: "не вдалося прибрати: {}", i.label)); }
+            continue;
+        }
         for p in &i.paths {
             match i.how {
+                How::WipeOld => _ = clean_dir(p, TEMP_AGE),
+                How::Components | How::Hibernation => {}
                 How::Wipe => wipe(p),
                 How::Remove => remove(p),
                 How::Quarantine => { seq += 1; if !quarantine(p, stamp, seq) { println!("{}", tf!("не удалось убрать: {}", "could not remove: {}", ja: "削除できませんでした: {}", pt: "não foi possível remover: {}", zh: "无法移除：{}", es: "no se pudo eliminar: {}", de: "konnte nicht entfernt werden: {}", fr: "impossible de supprimer : {}", tr: "kaldırılamadı: {}", tw: "無法移除：{}", uk: "не вдалося прибрати: {}", p.display())); } }
             }
         }
-        let left: u64 = i.paths.iter().map(|p| size_of(p)).sum();
+        let left: u64 = i.paths.iter().map(|p| measure(i.how, p)).sum();
         let gone = i.bytes.saturating_sub(left);
         if i.how == How::Quarantine { held += gone } else { freed += gone }
         if left > 0 && i.how != How::Quarantine { println!("{}", tf!("частично осталось {} (занято программой или нет прав): {}", "partially left {} (in use by a program or no rights): {}", ja: "{} が残りました (プログラムが使用中、または権限がありません): {}", pt: "{} restaram parcialmente (em uso por um programa ou sem permissão): {}", zh: "部分残留 {}（被程序占用或没有权限）：{}", es: "quedó en parte {} (en uso por un programa o sin permisos): {}", de: "teilweise übrig geblieben: {} (von einem Programm verwendet oder keine Rechte): {}", fr: "{} partiellement conservé (utilisé par un programme ou droits insuffisants) : {}", tr: "{} kısmen kaldı (program kullanıyor veya izin yok): {}", tw: "部分殘留 {}（正被程式使用中或權限不足）：{}", uk: "частково залишилося {} (зайнято програмою або немає прав): {}", human(left), i.label)); }
@@ -321,6 +379,27 @@ mod tests {
         select("n", &mut s); assert_eq!(s, [false; 4]);
         for no in ["no", "q", "нет", "exit", "1 no"] { let mut s = [true; 4]; select(no, &mut s); assert_eq!(s, [false; 4], "{no}"); }
         select("a", &mut s); assert_eq!(s, [true; 4]);
+    }
+
+    #[test]
+    fn temp_keeps_what_a_running_installer_needs() {
+        let r = rules();
+        assert!(r[0].how == How::WipeOld && r[1..].iter().all(|i| i.how != How::WipeOld));
+        assert!(r[0].paths.iter().any(|p| p.ends_with("Temp")));
+    }
+
+    #[test]
+    fn last_access_setting() {
+        for (value, on) in [(None, true), (Some(0), true), (Some(2), true), (Some(0x8000_0002), true), (Some(1), false), (Some(3), false), (Some(0x8000_0001), false), (Some(0x8000_0003), false)] {
+            assert_eq!(records_access(value), on, "{value:x?}");
+        }
+    }
+
+    #[test]
+    fn windows_items_are_offered_only_on_its_own_drive_and_never_by_default() {
+        let win = env::var("SystemRoot").unwrap().chars().next().unwrap();
+        assert!(system_items(win).iter().all(|i| i.risk == Risk::Ask) && !system_items(win).is_empty());
+        assert!(system_items(if win.eq_ignore_ascii_case(&'Z') { 'Y' } else { 'Z' }).is_empty());
     }
 
     #[test]

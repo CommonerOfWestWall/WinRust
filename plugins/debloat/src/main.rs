@@ -6,7 +6,8 @@
 //   defender   Defender exclusions for build caches and game libraries (opt-in: those folders are no longer scanned)
 //   ntfs       NTFS stops updating last-access times and creating 8.3 short names (after a reboot)
 //   dns        ad and tracker domains blocked in the hosts file
-//   background Store apps kept out of the background, no peer-to-peer update sharing, startup apps without Explorer's delay
+//   background Store apps kept out of the background, no peer-to-peer update sharing, startup apps without Explorer's delay,
+//              Defender's scheduled scans at low CPU priority
 //   vbs        virtualization-based security and memory integrity off (opt-in: faster games, weaker protection; after a reboot)
 // debloat --status <group>     prints on/off; exit code 0 = applied (its undo file exists)
 //
@@ -20,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-use winrust_common::{reg, t, tf, tweaks::{bg_regs, ntfs_regs, vbs_regs}};
+use winrust_common::{reg, t, tf, tweaks::{TELEMETRY_TASKS, bg_regs, ntfs_regs, vbs_regs}};
 
 // (service, what it is for). A function, not a `const`: `t!` needs the language at run time.
 fn services() -> Vec<(&'static str, &'static str)> {
@@ -62,10 +63,10 @@ fn regs() -> Vec<(&'static str, &'static str, u32, &'static str)> {
         (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "PreInstalledAppsEnabled", 0, t!("без предустановленных навязанных приложений", "no pre-installed promoted apps", ja: "プリインストールされたプロモーション アプリなし", pt: "sem apps promovidos pré-instalados", zh: "不预装推广应用", es: "sin aplicaciones promocionadas preinstaladas", de: "keine vorinstallierten beworbenen Apps", fr: "Aucune application mise en avant préinstallée", tr: "önceden yüklenmiş tanıtım uygulamaları yok", tw: "不預先安裝推廣應用程式", uk: "без попередньо встановлених нав'язаних програм")),
         (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "OemPreInstalledAppsEnabled", 0, t!("без навязанных приложений от OEM", "no OEM promoted apps", ja: "OEM のプロモーション アプリなし", pt: "sem apps promovidos do OEM", zh: "不预装 OEM 推广应用", es: "sin aplicaciones promocionadas del fabricante", de: "keine vom OEM beworbenen Apps", fr: "Aucune application mise en avant par le fabricant", tr: "üretici tanıtım uygulamaları yok", tw: "不預先安裝 OEM 推廣應用程式", uk: "без нав'язаних програм від OEM")),
         (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SystemPaneSuggestionsEnabled", 0, t!("без рекламы в меню «Пуск»", "no ads in Start", ja: "スタート メニューの広告なし", pt: "sem anúncios no menu Iniciar", zh: "开始菜单无广告", es: "sin anuncios en Inicio", de: "keine Werbung im Startmenü", fr: "Aucune publicité dans Démarrer", tr: "Başlat'ta reklam yok", tw: "開始功能表無廣告", uk: "без реклами в меню «Пуск»")),
-        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338388Value", 0, t!("без предложений в меню «Пуск»", "no suggestions in Start", ja: "スタート メニューのおすすめなし", pt: "sem sugestões no menu Iniciar", zh: "开始菜单无建议", es: "sin sugerencias en Inicio", de: "keine Vorschläge im Startmenü", fr: "Aucune suggestion dans Démarrer", tr: "Başlat'ta öneri yok", tw: "開始功能表無建議", uk: "без пропозицій у меню «Пуск»")),
-        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338389Value", 0, t!("без советов и предложений", "no tips and suggestions", ja: "ヒントやおすすめなし", pt: "sem dicas e sugestões", zh: "无提示和建议", es: "sin consejos ni sugerencias", de: "keine Tipps und Vorschläge", fr: "Aucun conseil ni suggestion", tr: "ipucu ve öneri yok", tw: "無提示與建議", uk: "без порад і пропозицій")),
-        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353694Value", 0, t!("без предложений в Параметрах", "no suggestions in Settings", ja: "設定のおすすめなし", pt: "sem sugestões nas Configurações", zh: "设置中无建议", es: "sin sugerencias en Configuración", de: "keine Vorschläge in den Einstellungen", fr: "Aucune suggestion dans Paramètres", tr: "Ayarlar'da öneri yok", tw: "設定中無建議", uk: "без пропозицій у Параметрах")),
-        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353696Value", 0, t!("без предложений в Параметрах", "no suggestions in Settings", ja: "設定のおすすめなし", pt: "sem sugestões nas Configurações", zh: "设置中无建议", es: "sin sugerencias en Configuración", de: "keine Vorschläge in den Einstellungen", fr: "Aucune suggestion dans Paramètres", tr: "Ayarlar'da öneri yok", tw: "設定中無建議", uk: "без пропозицій у Параметрах")),
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338388Enabled", 0, t!("без предложений в меню «Пуск»", "no suggestions in Start", ja: "スタート メニューのおすすめなし", pt: "sem sugestões no menu Iniciar", zh: "开始菜单无建议", es: "sin sugerencias en Inicio", de: "keine Vorschläge im Startmenü", fr: "Aucune suggestion dans Démarrer", tr: "Başlat'ta öneri yok", tw: "開始功能表無建議", uk: "без пропозицій у меню «Пуск»")),
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338389Enabled", 0, t!("без советов и предложений", "no tips and suggestions", ja: "ヒントやおすすめなし", pt: "sem dicas e sugestões", zh: "无提示和建议", es: "sin consejos ni sugerencias", de: "keine Tipps und Vorschläge", fr: "Aucun conseil ni suggestion", tr: "ipucu ve öneri yok", tw: "無提示與建議", uk: "без порад і пропозицій")),
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353694Enabled", 0, t!("без предложений в Параметрах", "no suggestions in Settings", ja: "設定のおすすめなし", pt: "sem sugestões nas Configurações", zh: "设置中无建议", es: "sin sugerencias en Configuración", de: "keine Vorschläge in den Einstellungen", fr: "Aucune suggestion dans Paramètres", tr: "Ayarlar'da öneri yok", tw: "設定中無建議", uk: "без пропозицій у Параметрах")),
+        (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-353696Enabled", 0, t!("без предложений в Параметрах", "no suggestions in Settings", ja: "設定のおすすめなし", pt: "sem sugestões nas Configurações", zh: "设置中无建议", es: "sin sugerencias en Configuración", de: "keine Vorschläge in den Einstellungen", fr: "Aucune suggestion dans Paramètres", tr: "Ayarlar'da öneri yok", tw: "設定中無建議", uk: "без пропозицій у Параметрах")),
         (r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "RotatingLockScreenOverlayEnabled", 0, t!("без рекламы на экране блокировки", "no ads on the lock screen", ja: "ロック画面の広告なし", pt: "sem anúncios na tela de bloqueio", zh: "锁屏界面无广告", es: "sin anuncios en la pantalla de bloqueo", de: "keine Werbung auf dem Sperrbildschirm", fr: "Aucune publicité sur l’écran de verrouillage", tr: "kilit ekranında reklam yok", tw: "鎖定畫面無廣告", uk: "без реклами на екрані блокування")),
     ]
 }
@@ -238,9 +239,15 @@ fn parse_task_names(csv: &str) -> Vec<String> {
     v
 }
 
-fn updater_tasks() -> Vec<String> {
+fn starts_with_any(name: &str, list: &[&str]) -> bool {
+    let name = name.to_lowercase();
+    list.iter().any(|p| name.starts_with(&p.to_lowercase()))
+}
+
+/// The tasks of this Windows whose path starts with an entry of `list`.
+fn tasks(list: &[&str]) -> Vec<String> {
     let (_, out) = run("schtasks.exe", &["/query", "/fo", "csv", "/nh"]);
-    parse_task_names(&out).into_iter().filter(|n| UPD_TASKS.iter().any(|p| n.to_lowercase().starts_with(&p.to_lowercase()))).collect()
+    parse_task_names(&out).into_iter().filter(|n| starts_with_any(n, list)).collect()
 }
 
 /// The task's own Enabled flag (inside <Settings>; triggers carry their own flags).
@@ -365,11 +372,16 @@ fn plan(g: Group) {
         };
         println!("{}", tf!("  политика  {0:<34} {1}   ({2})", "  policy  {0:<34} {1}   ({2})", ja: "  ポリシー  {0:<34} {1}   ({2})", pt: "  política  {0:<34} {1}   ({2})", zh: "  策略    {0:<34} {1}   ({2})", es: "  directiva {0:<34} {1}   ({2})", de: "  Richtlinie {0:<34} {1}   ({2})", fr: "  stratégie  {0 :<34} {1}   ({2})", tr: "  ilke    {0:<34} {1}   ({2})", tw: "  原則    {0:<34} {1}   ({2})", uk: "  політика  {0:<34} {1}   ({2})", value, state, why));
     }
+    let list = match g {
+        Group::Base => tasks(TELEMETRY_TASKS),
+        Group::Updaters => tasks(UPD_TASKS),
+        _ => vec![],
+    };
+    for t in list {
+        println!("{}", tf!("  задача  {0}   -> disabled", "  task    {0}   -> disabled", ja: "  タスク  {0}   -> disabled", pt: "  tarefa  {0}   -> disabled", zh: "  任务    {0}   -> disabled", es: "  tarea   {0}   -> deshabilitada", de: "  Aufgabe    {0}   -> disabled", fr: "  tâche    {0}   -> désactivée", tr: "  görev   {0}   -> kapalı", tw: "  工作    {0}   -> disabled", uk: "  завдання  {0}   -> вимкнено", t));
+    }
     match g {
         Group::Updaters => {
-            for t in updater_tasks() {
-                println!("{}", tf!("  задача  {0}   -> disabled", "  task    {0}   -> disabled", ja: "  タスク  {0}   -> disabled", pt: "  tarefa  {0}   -> disabled", zh: "  任务    {0}   -> disabled", es: "  tarea   {0}   -> deshabilitada", de: "  Aufgabe    {0}   -> disabled", fr: "  tâche    {0}   -> désactivée", tr: "  görev   {0}   -> kapalı", tw: "  工作    {0}   -> disabled", uk: "  завдання  {0}   -> вимкнено", t));
-            }
             let winget = if has_winget() {
                 t!("еженедельно winget upgrade --all", "weekly winget upgrade --all", ja: "毎週 winget upgrade --all", pt: "semanalmente winget upgrade --all", zh: "每周 winget upgrade --all", es: "winget upgrade --all semanal", de: "wöchentlich winget upgrade --all", fr: "mise à jour hebdomadaire avec winget upgrade --all", tr: "haftalık winget upgrade --all", tw: "每週執行 winget upgrade --all", uk: "щотижнево winget upgrade --all")
             } else {
@@ -448,6 +460,21 @@ fn apply_regs(list: &[(&str, &str, u32, &str)], log: &mut Log) -> Result<u32, St
     Ok(failed)
 }
 
+fn apply_tasks(list: &[&str], log: &mut Log) -> Result<u32, String> {
+    let mut failed = 0;
+    for t in tasks(list) {
+        if task_enabled(&t) != Some(true) {
+            println!("{}", tf!("пропуск {t}: уже отключена", "skip   {t}: already disabled", ja: "スキップ {t}: すでに無効です", pt: "ignorar {t}: já está desativada", zh: "跳过   {t}：已禁用", es: "omite  {t}: ya deshabilitada", de: "überspr. {t}: bereits deaktiviert", fr: "ignoré   {t} : déjà désactivée", tr: "atla   {t}: zaten kapalı", tw: "略過   {t}：已停用", uk: "пропуск {t}: уже вимкнено"));
+            continue;
+        }
+        log.line(&format!("task|{t}"))?;
+        let ok = run("schtasks.exe", &["/change", "/tn", &t, "/disable"]).0;
+        failed += !ok as u32;
+        println!("{}", tf!("{0}  {t}: отключена", "{0}  {t}: disabled", ja: "{0}  {t}: 無効にしました", pt: "{0}  {t}: desativada", zh: "{0}  {t}：已禁用", es: "{0}  {t}: deshabilitada", de: "{0}  {t}: deaktiviert", fr: "{0}  {t} : désactivée", tr: "{0}  {t}: kapatıldı", tw: "{0}  {t}：已停用", uk: "{0}  {t}: вимкнено", done(ok)));
+    }
+    Ok(failed)
+}
+
 fn can_replace_updaters(winget_present: bool) -> Result<(), String> {
     if winget_present {
         Ok(())
@@ -459,16 +486,7 @@ fn can_replace_updaters(winget_present: bool) -> Result<(), String> {
 fn apply_updaters(log: &mut Log) -> Result<u32, String> {
     can_replace_updaters(has_winget())?;
     let mut failed = apply_services(&upd_services(), log)?;
-    for t in updater_tasks() {
-        if task_enabled(&t) != Some(true) {
-            println!("{}", tf!("пропуск {t}: уже отключена", "skip   {t}: already disabled", ja: "スキップ {t}: すでに無効です", pt: "ignorar {t}: já está desativada", zh: "跳过   {t}：已禁用", es: "omite  {t}: ya deshabilitada", de: "überspr. {t}: bereits deaktiviert", fr: "ignoré   {t} : déjà désactivée", tr: "atla   {t}: zaten kapalı", tw: "略過   {t}：已停用", uk: "пропуск {t}: уже вимкнено"));
-            continue;
-        }
-        log.line(&format!("task|{t}"))?;
-        let ok = run("schtasks.exe", &["/change", "/tn", &t, "/disable"]).0;
-        failed += !ok as u32;
-        println!("{}", tf!("{0}  {t}: отключена", "{0}  {t}: disabled", ja: "{0}  {t}: 無効にしました", pt: "{0}  {t}: desativada", zh: "{0}  {t}：已禁用", es: "{0}  {t}: deshabilitada", de: "{0}  {t}: deaktiviert", fr: "{0}  {t} : désactivée", tr: "{0}  {t}: kapatıldı", tw: "{0}  {t}：已停用", uk: "{0}  {t}: вимкнено", done(ok)));
-    }
+    failed += apply_tasks(UPD_TASKS, log)?;
     if task_enabled(WINGET_TASK).is_some() {
         println!("{}", tf!("пропуск {WINGET_TASK}: уже есть", "skip   {WINGET_TASK}: already there", ja: "スキップ {WINGET_TASK}: すでにあります", pt: "ignorar {WINGET_TASK}: já existe", zh: "跳过   {WINGET_TASK}：已存在", es: "omite  {WINGET_TASK}: ya existe", de: "überspr. {WINGET_TASK}: bereits vorhanden", fr: "ignoré   {WINGET_TASK} : déjà présent", tr: "atla   {WINGET_TASK}: zaten var", tw: "略過   {WINGET_TASK}：已存在", uk: "пропуск {WINGET_TASK}: уже є"));
     } else {
@@ -559,7 +577,11 @@ fn apply(g: Group) -> Result<(), String> {
     let f = OpenOptions::new().create(true).append(true).open(&path).map_err(|e| tf!("{}: {e}", "{}: {e}", ja: "{}: {e}", pt: "{}: {e}", zh: "{}: {e}", fr: "{} : {e}", tw: "{}：{e}", uk: "{}: {e}", path.display()))?;
     let mut log = Log(f);
     let result = (|| Ok::<u32, String>(match g {
-        Group::Base => apply_services(&services(), &mut log)? + apply_regs(&regs(), &mut log)?,
+        Group::Base => {
+            let failed = apply_services(&services(), &mut log)? + apply_regs(&regs(), &mut log)?;
+            apply_tasks(TELEMETRY_TASKS, &mut log)?; // a task this Windows refuses to disable is printed, but must not fail the install
+            failed
+        }
         Group::Updaters => apply_updaters(&mut log)?,
         Group::Defender => apply_defender(&mut log)?,
         Group::Ntfs => apply_regs(&ntfs_regs(), &mut log)?,
@@ -680,8 +702,10 @@ fn restore_defender_exclusion(
 fn known(entry: &UndoEntry<'_>) -> bool {
     match *entry {
         UndoEntry::Service { name, .. } => services().iter().chain(&upd_services()).any(|s| s.0.eq_ignore_ascii_case(name)),
+        // debloat up to 0.8.8 wrote SubscribedContent-<id>Value, a name Windows does not read: its undo files must still work
+        UndoEntry::Registry { key, value, .. } if value.starts_with("SubscribedContent-") && value.ends_with("Value") => known(&UndoEntry::Registry { key, value: &value.replace("Value", "Enabled"), previous: "-" }),
         UndoEntry::Registry { key, value, .. } => regs().into_iter().chain(ntfs_regs()).chain(bg_regs()).chain(vbs_regs()).any(|r| r.0.eq_ignore_ascii_case(key) && r.1.eq_ignore_ascii_case(value)),
-        UndoEntry::EnableTask(name) => UPD_TASKS.iter().any(|p| name.to_lowercase().starts_with(&p.to_lowercase())),
+        UndoEntry::EnableTask(name) => starts_with_any(name, UPD_TASKS) || starts_with_any(name, TELEMETRY_TASKS),
         UndoEntry::DeleteTask(name) => name == WINGET_TASK,
         UndoEntry::DefenderExclusion { .. } | UndoEntry::HostsBlock => true,
     }
@@ -692,13 +716,14 @@ fn restore_entry(entry: UndoEntry<'_>) -> bool {
         return false;
     }
     match entry {
-        UndoEntry::Service { name, mode } => winrust_common::svc::set_start(name, mode),
+        // the program was uninstalled since and took its service along: nothing to put back
+        UndoEntry::Service { name, mode } => winrust_common::svc::set_start(name, mode) || !winrust_common::svc::exists(name),
         UndoEntry::Registry { key, value, previous: "-" } => delete_saved_value(key, value),
         UndoEntry::Registry { key, value, previous } => {
             previous.parse().is_ok_and(|data| reg_set(key, value, data))
         }
         UndoEntry::EnableTask(name) => {
-            run("schtasks.exe", &["/change", "/tn", name, "/enable"]).0 || task_is_missing(name, ps)
+            run("schtasks.exe", &["/change", "/tn", name, "/enable"]).0 || task_enabled(name) == Some(true) || task_is_missing(name, ps)
         }
         UndoEntry::DeleteTask(name) => {
             run("schtasks.exe", &["/delete", "/tn", name, "/f"]).0 || task_is_missing(name, ps)
@@ -938,11 +963,26 @@ mod tests {
 
     #[test]
     fn undo_refuses_what_debloat_never_changes() {
-        for ours in ["svc|DiagTrack|auto", r"reg|HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection|AllowTelemetry|-", r"task|\Adobe Acrobat Update Task", r"newtask|\WinRust\Update apps"] {
+        for ours in ["svc|DiagTrack|auto", r"reg|HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager|SubscribedContent-338388Value|-", r"task|\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser Exp", r"reg|HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection|AllowTelemetry|-", r"task|\Adobe Acrobat Update Task", r"newtask|\WinRust\Update apps"] {
             assert!(known(&parse_undo_line(ours).unwrap()), "{ours}");
         }
-        for planted in ["svc|WinDefend|disabled", r"reg|HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System|EnableLUA|0", r"task|\Microsoft\x", r"newtask|\Microsoft\x"] {
+        for planted in ["svc|WinDefend|disabled", r"reg|HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System|EnableLUA|0", r"reg|HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager|SubscribedContent-1Value|-", r"task|\Microsoft\x", r"newtask|\Microsoft\x"] {
             assert!(!known(&parse_undo_line(planted).unwrap()), "{planted}");
+        }
+    }
+
+    #[test]
+    fn undo_accepts_a_service_that_is_gone() {
+        let gone = upd_services().into_iter().map(|s| s.0).find(|s| !winrust_common::svc::exists(s));
+        if let Some(name) = gone {
+            assert!(restore_entry(UndoEntry::Service { name, mode: "demand" }), "{name}");
+        }
+    }
+
+    #[test]
+    fn suggestions_use_the_name_windows_reads() {
+        for (_, value, _, _) in regs().iter().filter(|r| r.0.ends_with("ContentDeliveryManager")) {
+            assert!(value.ends_with("Enabled"), "{value}");
         }
     }
 
